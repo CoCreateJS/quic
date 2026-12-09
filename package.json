@@ -16,17 +16,33 @@
     "http-3",
     "distributed-systems"
   ],
-  "publishConfig": { "access": "public" },
-  "repository": { "type": "git", "url": "git+https://github.com/CoCreateJS/quic.git" },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CoCreateJS/quic.git"
+  },
   "author": "CoCreate LLC",
   "license": "AGPL-3.0",
-  "bugs": { "url": "https://github.com/CoCreateJS/quic/issues" },
+  "bugs": {
+    "url": "https://github.com/CoCreateJS/quic/issues"
+  },
   "homepage": "https://CoCreateJS.com/docs/quic",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "main": "./src/index.js",
-  "exports": { ".": "./src/index.js" },
-  "scripts": { "build": "NODE_ENV=production webpack --config webpack.config.js", "test": "node --test test/*.test.js" },
-  "dependencies": { "@http3-server/server": "^0.3.2" },
-  "devDependencies": { "webpack": "^5.101.3", "webpack-cli": "^6.0.1" }
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "build": "NODE_ENV=production webpack --config webpack.config.js",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "webpack": "^5.101.3",
+    "webpack-cli": "^6.0.1"
+  }
 }

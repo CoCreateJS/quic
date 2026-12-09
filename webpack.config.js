@@ -7,6 +7,5 @@ export default {
     target: 'node',
     entry: './src/index.js',
     output: { path: path.join(root, 'dist'), filename: 'index.js', library: { type: 'module' }, clean: true },
-    experiments: { outputModule: true },
-    externals: { '@http3-server/server': 'module @http3-server/server' }
+    experiments: { outputModule: true }
 };
