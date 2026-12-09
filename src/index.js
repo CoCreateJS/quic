@@ -81,9 +81,9 @@ class QuicListener extends EventEmitter {
     }
 
     async start(options = {}) {
+        if (this.stopping) await this.stopping;
         if (this.listening) return this;
         if (this.starting) return this.starting;
-        if (this.stopping) await this.stopping;
 
         const settings = { ...this.options, ...options };
         const port = Number(settings.port ?? this.requestedPort);
@@ -142,41 +142,35 @@ class QuicListener extends EventEmitter {
 
     async stop({ gracePeriodMs = 10000 } = {}) {
         if (this.stopping) return this.stopping;
-        if (this.starting) {
-            try { await this.starting; } catch { return; }
-        }
-        const endpoint = this.endpoint;
-        if (!endpoint) {
-            this.listening = false;
-            return;
-        }
-
-        this.stopping = (async () => {
+        this.listening = false;
+        this.stopping = Promise.resolve().then(async () => {
             let timeout;
-            let timedOut = false;
+            let endpoint;
             try {
-                const closed = Promise.resolve().then(() => endpoint.close());
-                const timeoutPromise = new Promise(resolve => {
-                    timeout = setTimeout(() => {
-                        timedOut = true;
-                        resolve();
-                    }, Math.max(0, Number(gracePeriodMs) || 0));
-                    timeout.unref?.();
+                if (this.starting) await this.starting;
+                endpoint = this.endpoint;
+                this.listening = false;
+                if (!endpoint) return;
+                const closed = Promise.resolve().then(async () => {
+                    await endpoint.close();
+                    await endpoint.closed;
                 });
-                await Promise.race([closed, timeoutPromise]);
-                if (timedOut) endpoint.destroy?.();
-                await endpoint.closed;
+                const deadline = new Promise(resolve => {
+                    timeout = setTimeout(() => resolve(false), Math.max(0, Number(gracePeriodMs) || 0));
+                });
+                if (!await Promise.race([closed.then(() => true), deadline])) {
+                    endpoint.destroy?.();
+                }
+            } catch (error) {
+                endpoint?.destroy?.();
+                throw error;
             } finally {
                 clearTimeout(timeout);
                 this.listening = false;
-                if (this.endpoint === endpoint) this.endpoint = null;
-                if (!this.closed) {
-                    this.closed = true;
-                    this.emit('close');
-                }
+                if (this.endpoint === endpoint && endpoint) this.handleEndpointClosed(endpoint);
                 this.stopping = null;
             }
-        })();
+        });
         return this.stopping;
     }
 
@@ -242,6 +236,8 @@ class QuicListener extends EventEmitter {
             this.endpoint = null;
             this.listening = false;
             this.closed = true;
+            this.sessions.clear();
+            this.emit('close');
         }
         this.reportError(error);
     }
