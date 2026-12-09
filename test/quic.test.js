@@ -37,8 +37,6 @@ function makeNativeQuic() {
                 closed,
                 onSession,
                 options,
-                sniUpdates: [],
-                setSNIContexts(entries) { this.sniUpdates.push(entries); },
                 async close() { this.listening = false; resolveClosed(); },
                 destroy(error) { this.listening = false; error ? rejectClosed(error) : resolveClosed(); }
             };
@@ -105,8 +103,11 @@ test('creates an in-memory SNI listener and handles native HTTP/3 header callbac
     assert.deepEqual(received, { stream, headers });
 
     const key = generateKeyPairSync('ed25519').privateKey;
-    listener.updateSNI('example.test', { key, cert: Buffer.from('new certificate') });
-    assert.deepEqual(endpoint.sniUpdates[0]['example.test'].keys, [key]);
+    assert.equal(await quic.refreshCertificate('example.test', { key, cert: Buffer.from('new certificate') }), true);
+    assert.equal(endpoint.listening, false);
+    assert.deepEqual(native.endpoints[1].options.sni['example.test'].keys, [key]);
+    assert.equal(listener.listening, true);
+    assert.equal(native.endpoints[1].options.enableEarlyData, false);
 
     await listener.stop({ gracePeriodMs: 100 });
     assert.equal(listener.listening, false);
@@ -134,7 +135,7 @@ test('native Node HTTP/3 serves requests when QUIC is compiled and activated', {
         const certificateFile = path.join(directory, 'cert.pem');
         const privateKeyFile = path.join(directory, 'key.pem');
         execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', privateKeyFile,
-            '-out', certificateFile, '-subj', '/CN=localhost', '-days', '1'], { stdio: 'ignore' });
+            '-out', certificateFile, '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-days', '1'], { stdio: 'ignore' });
         const { readFile } = await import('node:fs/promises');
         const [cert, key] = await Promise.all([readFile(certificateFile), readFile(privateKeyFile)]);
         const quic = await init(makeServer(true), { loadNative: async () => nativeQuic });
@@ -156,7 +157,7 @@ test('native Node HTTP/3 serves requests when QUIC is compiled and activated', {
 
         const session = await nativeQuic.connect(`127.0.0.1:${port}`, {
             servername: 'localhost',
-            rejectUnauthorized: false
+            ca: cert
         });
         t.after(() => session.close());
         const stream = await session.createBidirectionalStream({
@@ -177,4 +178,99 @@ test('native Node HTTP/3 serves requests when QUIC is compiled and activated', {
         if (tcp.listening) await new Promise(resolve => tcp.close(resolve));
         await rm(directory, { recursive: true, force: true });
     }
+});
+
+test('bounds stalled startup, destroys a late endpoint and ignores its state after restart', { timeout: 2000 }, async () => {
+    const native = makeNativeQuic();
+    const listen = native.listen.bind(native);
+    const delayed = Promise.withResolvers();
+    native.listen = () => delayed.promise;
+    const quic = await init(makeServer(), { loadNative: async () => native });
+    const listener = quic.createServer(443, { startTimeoutMs: 15 });
+    listener.on('error', () => {});
+    const starting = listener.start();
+    const stopping = listener.stop();
+    await assert.rejects(starting, /startup timed out/);
+    await stopping;
+    assert.equal(listener.listening, false);
+
+    native.listen = listen;
+    await listener.start();
+    const current = listener.endpoint;
+    const late = await listen(null, current.options);
+    delayed.resolve(late);
+    await late.closed;
+    assert.equal(late.listening, false);
+    assert.equal(listener.endpoint, current);
+    await quic.close();
+});
+
+test('bounds forced shutdown, clears sessions and restarts after failure', { timeout: 2000 }, async () => {
+    const native = makeNativeQuic();
+    const quic = await init(makeServer(), { loadNative: async () => native });
+    const listener = quic.createServer(443, { forceTimeoutMs: 15 });
+    listener.on('error', () => {});
+    await listener.start();
+    const endpoint = listener.endpoint;
+    const session = { closed: new Promise(() => {}) };
+    endpoint.onSession(session);
+    assert.equal(listener.connections, 1);
+    const never = new Promise(() => {});
+    endpoint.close = () => never;
+    let forced = 0;
+    endpoint.destroy = () => { forced++; return never; };
+    const stopping = listener.stop({ gracePeriodMs: 15 });
+    assert.equal(listener.listening, false);
+    await assert.rejects(stopping, /forced shutdown timed out/);
+    assert.equal(forced, 1);
+    assert.equal(listener.connections, 0);
+    assert.equal(listener.endpoint, null);
+
+    await listener.start();
+    const failure = new Error('endpoint failed');
+    const error = new Promise(resolve => listener.once('error', resolve));
+    listener.endpoint.onSession(session);
+    listener.endpoint.destroy(failure);
+    assert.equal(await error, failure);
+    assert.equal(listener.connections, 0);
+    assert.equal(listener.listening, false);
+    await listener.start();
+    await listener.stop();
+});
+
+test('renews all shared exact and wildcard contexts while preserving unrelated settings', async () => {
+    const native = makeNativeQuic();
+    const server = makeServer();
+    const quic = await init(server, { loadNative: async () => native });
+    const before = { certificateHost: 'cert.example.test', organizationId: 'org',
+        keys: ['key'], certs: [Buffer.from('old certificate')], authoritative: false, port: 8443 };
+    const unrelated = { port: 443, verifyPrivateKey: true };
+    const listener = quic.createServer(443, {
+        enableEarlyData: true, verifyClient: true, sni: {
+            '*': before, 'api.example.test': before, 'other.test': unrelated
+        }
+    });
+    await listener.start();
+    assert.equal(await quic.refreshCertificate('unrelated.test', { key: 'key', cert: 'cert' }), false);
+    const identity = { key: 'new key', cert: Buffer.from('new cert'), organizationId: 'org' };
+    assert.equal(await quic.refreshCertificate('cert.example.test', identity), true);
+    const { options } = listener.endpoint;
+    assert.deepEqual(options.sni['*'], { ...before, keys: [identity.key], certs: [identity.cert] });
+    assert.deepEqual(options.sni['api.example.test'], options.sni['*']);
+    assert.deepEqual(options.sni['other.test'], unrelated);
+    assert.equal(options.verifyClient, true);
+    assert.equal(options.enableEarlyData, false);
+    assert.equal(native.endpoints.length, 2);
+
+    const listen = native.listen;
+    listener.on('error', () => {});
+    native.listen = async () => { throw new Error('unable to rebind'); };
+    const latest = Buffer.from('latest cert');
+    assert.equal(await quic.refreshCertificate('cert.example.test', { ...identity, cert: latest }), true);
+    assert.equal(listener.listening, false);
+    native.listen = listen;
+    await listener.start();
+    assert.equal(listener.endpoint.options.sni['*'].certs[0], latest);
+    assert.equal(listener.endpoint.options.sni['api.example.test'].certs[0], latest);
+    await listener.stop();
 });

@@ -45,15 +45,18 @@ binds UDP on the configured HTTPS port, so HTTPS over TCP and HTTP/3 over UDP
 can use the same port number. CoCreate's general UDP module does not own or
 bind the QUIC socket.
 
-Node's endpoint supports replacing SNI contexts while it is running. When
-CoCreate TLS notifies the server that a certificate was created or renewed,
-the HTTP integration refreshes that host's in-memory QUIC identity for new
-connections. Existing sessions keep their established identity.
+Host objects can specify `certificateHost` to share a certificate, `port` for
+the HTTPS origin port, and `authoritative: false` to exclude the origin.
+Node selects exact SNI names and one default certificate. Configured wildcard
+names that share the default certificate cover a single DNS label.
 
-The HTTP module only advertises HTTP/3 with `Alt-Svc` after the QUIC listener
-successfully binds. It clears stale advertisements when that listener is
-unavailable. A QUIC startup or runtime failure is reported without stopping
-HTTP/1.1 or HTTP/2.
+Certificate renewal updates every context that uses the renewed certificate.
+QUIC drains and restarts the listener to reapply its complete TLS and origin
+configuration. During that interval, HTTPS clears its HTTP/3 advertisement.
+`startTimeoutMs`, `gracePeriodMs`, and `forceTimeoutMs` bound the three phases
+and default to 10,000, 10,000, and 1,000 milliseconds, respectively. HTTP
+also applies `startTimeoutMs` to its initial certificate lookup. TLS 0-RTT
+is disabled on CoCreate QUIC listeners.
 
 ## HTTP/3 scope
 

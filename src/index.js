@@ -1,5 +1,23 @@
 import { EventEmitter } from 'node:events';
 
+async function within(operation, milliseconds, message) {
+    let timer;
+    try {
+        return await Promise.race([
+            operation,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(message)), milliseconds);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function timeoutMs(value, fallback) {
+    return Number.isFinite(value) && value >= 0 && value <= 2147483647 ? value : fallback;
+}
+
 const EXPECTED_UNAVAILABLE_CODES = new Set([
     'ERR_MODULE_NOT_FOUND',
     'ERR_UNKNOWN_BUILTIN_MODULE',
@@ -41,11 +59,18 @@ class QuicListener extends EventEmitter {
         this.handlers = {};
         this.endpoint = null;
         this.sessions = new Set();
-        this.listening = false;
+        this.active = false;
         this.optional = true;
         this.starting = null;
         this.stopping = null;
         this.closed = false;
+        this.lastStart = {};
+        this.renewals = Promise.resolve();
+        this.stopVersion = 0;
+    }
+
+    get listening() {
+        return this.active && this.endpoint?.listening !== false && !this.endpoint?.closing && !this.endpoint?.destroyed;
     }
 
     get address() {
@@ -81,9 +106,13 @@ class QuicListener extends EventEmitter {
     }
 
     async start(options = {}) {
-        if (this.stopping) await this.stopping;
+        while (this.stopping) await this.stopping.catch(() => {});
         if (this.listening) return this;
         if (this.starting) return this.starting;
+        if (this.endpoint) {
+            await this.stopEndpoint().catch(() => {});
+            return this.start(options);
+        }
 
         const settings = { ...this.options, ...options };
         const port = Number(settings.port ?? this.requestedPort);
@@ -100,33 +129,70 @@ class QuicListener extends EventEmitter {
         delete nativeOptions.address;
         delete nativeOptions.port;
         delete nativeOptions.gracePeriodMs;
+        delete nativeOptions.startTimeoutMs;
+        delete nativeOptions.forceTimeoutMs;
+        nativeOptions.enableEarlyData = false;
 
+        this.lastStart = { ...options };
+        const sessions = this.sessions = new Set();
+        let abandoned = false;
         const listener = this;
         nativeOptions.onerror = error => listener.reportError(error);
         nativeOptions.onheaders = function onheaders(headers) {
+            if (abandoned || listener.sessions !== sessions) return;
             return listener.dispatchStream(this, headers);
         };
+        const pending = Promise.resolve().then(() => this.nativeQuic.listen(session => {
+            if (abandoned || this.sessions !== sessions) {
+                Promise.resolve(session.closed).catch(() => {});
+                session.destroy?.();
+                return;
+            }
+            this.trackSession(session, sessions);
+        }, nativeOptions)).then(async endpoint => {
+            if (abandoned) {
+                Promise.resolve(endpoint.closed).catch(() => {});
+                await endpoint.destroy?.();
+            }
+            return endpoint;
+        });
 
-        this.starting = Promise.resolve()
-            .then(() => this.nativeQuic.listen(session => this.trackSession(session), nativeOptions))
+        this.starting = within(pending, timeoutMs(settings.startTimeoutMs, 10000),
+            'Native QUIC startup timed out.')
             .then(endpoint => {
                 this.endpoint = endpoint;
                 this.closed = false;
-                if (endpoint?.closed && typeof endpoint.closed.then === 'function') {
+                if (endpoint.closed) {
                     endpoint.closed.then(
                         () => this.handleEndpointClosed(endpoint),
-                        error => this.handleEndpointError(endpoint, error)
+                        error => {
+                            this.handleEndpointClosed(endpoint);
+                            this.reportError(error);
+                        }
                     );
                 }
-                if (endpoint?.listening === false) {
+                if (this.stopping) throw new Error('Native QUIC startup was stopped.');
+                if (endpoint.listening === false || endpoint.closing || endpoint.destroyed) {
                     throw new Error(`Native QUIC endpoint did not begin listening on ${endpointOptions.address}.`);
                 }
-                this.listening = true;
+                this.active = true;
                 this.emit('listening');
                 return this;
             })
-            .catch(error => {
-                this.listening = false;
+            .catch(async error => {
+                abandoned = true;
+                this.active = false;
+                sessions.clear();
+                const endpoint = this.endpoint;
+                if (endpoint && !this.stopping) {
+                    try {
+                        await this.destroyEndpoint(endpoint);
+                    } catch (closeError) {
+                        this.reportError(closeError);
+                    } finally {
+                        this.handleEndpointClosed(endpoint);
+                    }
+                }
                 this.reportError(error);
                 throw error;
             })
@@ -140,38 +206,37 @@ class QuicListener extends EventEmitter {
         return this;
     }
 
-    async stop({ gracePeriodMs = 10000 } = {}) {
+    stop({ gracePeriodMs = this.options.gracePeriodMs } = {}) {
+        this.stopVersion++;
+        return this.stopEndpoint(gracePeriodMs);
+    }
+
+    stopEndpoint(gracePeriodMs = this.options.gracePeriodMs) {
         if (this.stopping) return this.stopping;
-        this.listening = false;
+        this.active = false;
         this.stopping = Promise.resolve().then(async () => {
-            let timeout;
-            let endpoint;
+            if (this.starting) await this.starting.catch(() => {});
+            const endpoint = this.endpoint;
+            if (!endpoint) return;
             try {
-                if (this.starting) await this.starting;
-                endpoint = this.endpoint;
-                this.listening = false;
-                if (!endpoint) return;
-                const closed = Promise.resolve().then(async () => {
+                await within(Promise.resolve().then(async () => {
                     await endpoint.close();
                     await endpoint.closed;
-                });
-                const deadline = new Promise(resolve => {
-                    timeout = setTimeout(() => resolve(false), Math.max(0, Number(gracePeriodMs) || 0));
-                });
-                if (!await Promise.race([closed.then(() => true), deadline])) {
-                    endpoint.destroy?.();
-                }
-            } catch (error) {
-                endpoint?.destroy?.();
-                throw error;
+                }), timeoutMs(gracePeriodMs, 10000), 'Native QUIC graceful shutdown timed out.');
+            } catch {
+                await this.destroyEndpoint(endpoint);
             } finally {
-                clearTimeout(timeout);
-                this.listening = false;
-                if (this.endpoint === endpoint && endpoint) this.handleEndpointClosed(endpoint);
-                this.stopping = null;
+                this.handleEndpointClosed(endpoint);
             }
-        });
+        }).finally(() => { this.stopping = null; });
         return this.stopping;
+    }
+
+    destroyEndpoint(endpoint) {
+        return within(Promise.resolve().then(async () => {
+            await endpoint.destroy();
+            await endpoint.closed;
+        }), timeoutMs(this.options.forceTimeoutMs, 1000), 'Native QUIC forced shutdown timed out.');
     }
 
     close(callback) {
@@ -182,22 +247,41 @@ class QuicListener extends EventEmitter {
 
     updateSNI(host, identity) {
         if (!host || !identity) return false;
-        const entry = { keys: [identity.key], certs: [identity.cert] };
-        if (this.endpoint?.setSNIContexts) {
-            this.endpoint.setSNIContexts({ [host]: entry });
+        const sni = { ...this.options.sni, ...this.lastStart.sni };
+        const hosts = Object.keys(sni).filter(name =>
+            (sni[name].certificateHost ?? name) === host &&
+            (identity.organizationId == null || sni[name].organizationId == null ||
+                identity.organizationId === sni[name].organizationId));
+        if (hosts.length === 0) return false;
+        for (const name of hosts) {
+            sni[name] = { ...sni[name], keys: [identity.key], certs: [identity.cert] };
         }
-        const sni = { ...(this.options.sni || {}), [host]: entry };
-        this.options = { ...this.options, sni };
+        this.setOptions({ sni });
+        delete this.lastStart.sni;
+        const version = this.stopVersion;
+        const renew = this.renewals.catch(() => {}).then(async () => {
+            // The native setter forwards identity fields only. Restart to retain
+            // shared TLS settings, ORIGIN options and the default '*' identity.
+            if (this.starting) await this.starting.catch(() => {});
+            if (this.listening && version === this.stopVersion) {
+                await this.stopEndpoint();
+                const state = this.server.state;
+                if (version === this.stopVersion && !state?.isDraining && !state?.isShuttingDown &&
+                    !state?.isCordon && !state?.isCordoned) await this.start(this.lastStart);
+            }
+        });
+        this.renewals = renew;
+        void renew.catch(error => this.reportError(error));
         return true;
     }
 
-    trackSession(session) {
-        this.sessions.add(session);
+    trackSession(session, sessions) {
+        sessions.add(session);
         session.onerror = error => this.reportError(error);
         Promise.resolve(session.closed).then(
-            () => this.sessions.delete(session),
+            () => sessions.delete(session),
             error => {
-                this.sessions.delete(session);
+                sessions.delete(session);
                 this.reportError(error);
             }
         );
@@ -225,21 +309,11 @@ class QuicListener extends EventEmitter {
     handleEndpointClosed(endpoint) {
         if (this.endpoint !== endpoint || this.closed) return;
         this.endpoint = null;
-        this.listening = false;
+        this.active = false;
         this.closed = true;
         this.sessions.clear();
+        this.sessions = new Set();
         this.emit('close');
-    }
-
-    handleEndpointError(endpoint, error) {
-        if (this.endpoint === endpoint) {
-            this.endpoint = null;
-            this.listening = false;
-            this.closed = true;
-            this.sessions.clear();
-            this.emit('close');
-        }
-        this.reportError(error);
     }
 
     reportError(error) {
@@ -292,11 +366,17 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
     }
 
     async function refreshCertificate(host, identity) {
-        const domain = String(host || '').toLowerCase().replace(/:\d+$/, '');
+        const authority = String(host || '').trim().toLowerCase();
+        const domain = authority.startsWith('[') ? authority.slice(1, authority.indexOf(']'))
+            : authority.indexOf(':') === authority.lastIndexOf(':') ? authority.replace(/:\d+$/, '') : authority;
         if (!domain) return false;
-        let updated = false;
-        for (const listener of instances) updated = listener.updateSNI(domain, identity) || updated;
-        return updated;
+        const updates = [...instances]
+            .filter(listener => listener.updateSNI(domain, identity))
+            .map(listener => listener.renewals);
+        // The updated identities remain configured if the optional listener
+        // fails to rebind. Restart failures are reported by the listener.
+        await Promise.allSettled(updates);
+        return updates.length > 0;
     }
 
     Object.defineProperties(api, {
