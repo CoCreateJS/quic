@@ -1,3 +1,10 @@
+## [1.0.1](https://github.com/CoCreateJS/quic/compare/v1.0.0...v1.0.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* update dependencies and release automation ([7180d06](https://github.com/CoCreateJS/quic/commit/7180d062141f581d0db97d6c8cdab08c69e8b343))
+
 # 1.0.0 (2026-12-10)
 
 

@@ -1,7 +1,7 @@
 {
   "name": "@cocreate/quic",
   "displayName": "CoCreate QUIC",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Composable QUIC transport integration for CoCreate servers, providing HTTP/3 listener support that the HTTP module can adapt to its normalized request handling.",
   "keywords": [
     "javascript",
