@@ -122,7 +122,7 @@ class QuicListener extends EventEmitter {
             throw error;
         }
 
-        const address = settings.address || process.env.BIND_IP || '0.0.0.0';
+        const address = settings.address || process.env.BIND_IP || this.server?.bindIp || '0.0.0.0';
         const endpointOptions = { ...(settings.endpoint || {}) };
         endpointOptions.address ??= formatAddress(address, port);
         const nativeOptions = { ...settings, endpoint: endpointOptions };
@@ -201,7 +201,7 @@ class QuicListener extends EventEmitter {
         return this.starting;
     }
 
-    listen(port = this.requestedPort, address = this.options.address || process.env.BIND_IP || '0.0.0.0', callback) {
+    listen(port = this.requestedPort, address = this.options.address || process.env.BIND_IP || this.server?.bindIp || '0.0.0.0', callback) {
         void this.start({ port: Number(port), address }).then(() => callback?.()).catch(() => {});
         return this;
     }
