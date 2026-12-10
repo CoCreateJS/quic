@@ -140,6 +140,7 @@ test('native Node HTTP/3 serves requests when QUIC is compiled and activated', {
         const [cert, key] = await Promise.all([readFile(certificateFile), readFile(privateKeyFile)]);
         const quic = await init(makeServer(true), { loadNative: async () => nativeQuic });
         const listener = quic.createServer(0, {
+            alpn: 'h3',
             sni: { localhost: { keys: [createPrivateKey(key)], certs: [cert] } }
         });
         listener.handle({ onheaders(headers) {
@@ -157,20 +158,23 @@ test('native Node HTTP/3 serves requests when QUIC is compiled and activated', {
 
         const session = await nativeQuic.connect(`127.0.0.1:${port}`, {
             servername: 'localhost',
-            ca: cert
+            ca: cert,
+            alpn: 'h3'
         });
         t.after(() => session.close());
+        let responseHeaders;
         const stream = await session.createBidirectionalStream({
-            headers: {
-                ':method': 'GET',
-                ':path': '/health',
-                ':scheme': 'https',
-                ':authority': 'localhost'
-            }
+            onheaders(headers) { responseHeaders = headers; }
         });
+        stream.sendHeaders({
+            ':method': 'GET',
+            ':path': '/health',
+            ':scheme': 'https',
+            ':authority': 'localhost'
+        }, { terminal: true });
         const chunks = [];
         for await (const batch of stream) for (const chunk of batch) chunks.push(Buffer.from(chunk));
-        assert.equal(stream.headers[':status'], 200);
+        assert.equal(responseHeaders[':status'], 200);
         assert.equal(Buffer.concat(chunks).toString(), 'served /health');
         await session.close();
         await listener.stop();
