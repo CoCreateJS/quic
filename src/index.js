@@ -25,12 +25,8 @@ const EXPECTED_UNAVAILABLE_CODES = new Set([
     'ERR_QUIC_DISABLED'
 ]);
 
-function http3Config(server) {
-    return server?.config?.get?.('http3') || {};
-}
-
-function http3Enabled(server, config = http3Config(server)) {
-    return config.enabled === true || server?.config?.get?.('http3.enabled') === true;
+function quicConfig(server) {
+    return { enabled: true, ...server?.config?.get?.('quic') };
 }
 
 async function loadNativeQuic() {
@@ -108,7 +104,7 @@ class QuicListener extends EventEmitter {
 
     async start(options = {}) {
         while (this.stopping) await this.stopping.catch(() => {});
-        if (this.cordoned || this.listening) return this;
+        if (this.listening) return this;
         if (this.starting) return this.starting;
         if (this.endpoint) {
             await this.stopEndpoint().catch(() => {});
@@ -144,7 +140,7 @@ class QuicListener extends EventEmitter {
             return listener.dispatchStream(this, headers);
         };
         const pending = Promise.resolve().then(() => this.nativeQuic.listen(session => {
-            if (abandoned || this.sessions !== sessions) {
+            if (this.cordoned || abandoned || this.sessions !== sessions) {
                 Promise.resolve(session.closed).catch(() => {});
                 session.destroy?.();
                 return;
@@ -266,7 +262,7 @@ class QuicListener extends EventEmitter {
             if (this.starting) await this.starting.catch(() => {});
             if (this.listening && version === this.stopVersion) {
                 await this.stopEndpoint();
-                if (version === this.stopVersion && !this.cordoned) await this.start(this.lastStart);
+                if (version === this.stopVersion) await this.start(this.lastStart);
             }
         });
         this.renewals = renew;
@@ -327,8 +323,8 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
     if (!server) throw new TypeError('QUIC.init requires a server instance.');
     const isWorker = server.isWorker ?? true;
     if (!isWorker) return { enabled: false, available: false, reason: 'not-worker' };
-    const config = http3Config(server);
-    if (!http3Enabled(server, config)) {
+    const config = quicConfig(server);
+    if (config.enabled === false) {
         return { enabled: false, available: false, reason: 'disabled' };
     }
 
@@ -347,7 +343,7 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
         return { enabled: true, available: false, reason: 'runtime-unavailable' };
     }
 
-    const api = { enabled: true, available: true, reason: null, createServer };
+    const api = { config, enabled: true, available: true, reason: null, createServer };
     const instances = new Set();
     let cordoned = false;
     let ready = false;
@@ -360,14 +356,12 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
     const start = () => {
         ready = true;
         return serialize(async () => {
-            if (cordoned) return;
             await Promise.allSettled([...instances].map(instance => instance.start()));
         });
     };
     const onCordon = ({ value }) => {
         cordoned = Boolean(value);
         for (const instance of instances) instance.cordoned = cordoned;
-        return cordoned ? serialize(shutdown) : start();
     };
     const shutdown = async () => {
         const results = await Promise.allSettled([...instances].map(instance => instance.stop()));
@@ -384,7 +378,7 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
         listener.cordoned = cordoned;
         instances.add(listener);
         Object.defineProperty(api, key, { value: listener, enumerable: true, configurable: true });
-        if (ready && !cordoned) void serialize(() => listener.start()).catch(() => {});
+        if (ready) void serialize(() => listener.start()).catch(() => {});
         return listener;
     }
 
