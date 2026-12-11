@@ -67,6 +67,7 @@ class QuicListener extends EventEmitter {
         this.lastStart = {};
         this.renewals = Promise.resolve();
         this.stopVersion = 0;
+        this.cordoned = false;
     }
 
     get listening() {
@@ -107,7 +108,7 @@ class QuicListener extends EventEmitter {
 
     async start(options = {}) {
         while (this.stopping) await this.stopping.catch(() => {});
-        if (this.listening) return this;
+        if (this.cordoned || this.listening) return this;
         if (this.starting) return this.starting;
         if (this.endpoint) {
             await this.stopEndpoint().catch(() => {});
@@ -265,9 +266,7 @@ class QuicListener extends EventEmitter {
             if (this.starting) await this.starting.catch(() => {});
             if (this.listening && version === this.stopVersion) {
                 await this.stopEndpoint();
-                const state = this.server.state;
-                if (version === this.stopVersion && !state?.isDraining && !state?.isShuttingDown &&
-                    !state?.isCordon && !state?.isCordoned) await this.start(this.lastStart);
+                if (version === this.stopVersion && !this.cordoned) await this.start(this.lastStart);
             }
         });
         this.renewals = renew;
@@ -326,6 +325,8 @@ class QuicListener extends EventEmitter {
 /** Initialize the optional native Node.js QUIC listener registry. */
 export async function init(server, { loadNative = loadNativeQuic } = {}) {
     if (!server) throw new TypeError('QUIC.init requires a server instance.');
+    const isWorker = server.isWorker ?? true;
+    if (!isWorker) return { enabled: false, available: false, reason: 'not-worker' };
     const config = http3Config(server);
     if (!http3Enabled(server, config)) {
         return { enabled: false, available: false, reason: 'disabled' };
@@ -348,6 +349,26 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
 
     const api = { enabled: true, available: true, reason: null, createServer };
     const instances = new Set();
+    let cordoned = false;
+    let ready = false;
+    let pending = Promise.resolve();
+    const serialize = action => {
+        const next = pending.then(action);
+        pending = next.catch(() => {});
+        return next;
+    };
+    const start = () => {
+        ready = true;
+        return serialize(async () => {
+            if (cordoned) return;
+            await Promise.allSettled([...instances].map(instance => instance.start()));
+        });
+    };
+    const onCordon = ({ value }) => {
+        cordoned = Boolean(value);
+        for (const instance of instances) instance.cordoned = cordoned;
+        return cordoned ? serialize(shutdown) : start();
+    };
     const shutdown = async () => {
         const results = await Promise.allSettled([...instances].map(instance => instance.stop()));
         for (const result of results) {
@@ -360,8 +381,10 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
         if (!Number.isInteger(key) || key < 0 || key > 65535) throw new RangeError(`Invalid QUIC port: ${port}`);
         if (api[key]) return api[key];
         const listener = new QuicListener(nativeQuic, server, key, options);
+        listener.cordoned = cordoned;
         instances.add(listener);
         Object.defineProperty(api, key, { value: listener, enumerable: true, configurable: true });
+        if (ready && !cordoned) void serialize(() => listener.start()).catch(() => {});
         return listener;
     }
 
@@ -380,11 +403,24 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
     }
 
     Object.defineProperties(api, {
+        start: { value: start },
         close: { value: shutdown },
         stop: { value: shutdown },
         refreshCertificate: { value: refreshCertificate }
     });
-    (server.shutdownHandlers ??= new Set()).add(shutdown);
+    if (typeof server.on === 'function') {
+        server.on('state.cordon', onCordon);
+        server.on('server.ready', start);
+    } else {
+        ready = true;
+    }
+    (server.shutdownHandlers ??= new Set()).add(async () => {
+        cordoned = true;
+        for (const instance of instances) instance.cordoned = true;
+        server.off?.('state.cordon', onCordon);
+        server.off?.('server.ready', start);
+        await serialize(shutdown);
+    });
     return api;
 }
 
