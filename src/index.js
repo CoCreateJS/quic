@@ -1,4 +1,37 @@
 import { EventEmitter } from 'node:events';
+import { lookup } from 'node:dns/promises';
+import { dotNotationToObject } from '@cocreate/utils';
+
+const DEFAULT_QUIC_CONFIG = {
+    enabled: true,
+    proxy: [
+        {
+            execute: 'db.object.read',
+            array: 'servers',
+            filter: {
+                query: {
+                    uuid: '$server.id',
+                    'state.isProxy': false,
+                    'primary.status': 'running'
+                },
+                limit: 1
+            }
+        },
+        {
+            execute: 'db.object.read',
+            array: 'servers',
+            filter: {
+                query: {
+                    'state.isProxy': false,
+                    'state.isDNS': false,
+                    'primary.status': 'running'
+                },
+                sort: [{ key: 'uuid', direction: 'asc' }],
+                limit: 0
+            }
+        }
+    ]
+};
 
 async function within(operation, milliseconds, message) {
     let timer;
@@ -26,7 +59,7 @@ const EXPECTED_UNAVAILABLE_CODES = new Set([
 ]);
 
 function quicConfig(server) {
-    return { enabled: true, ...server?.config?.get?.('quic') };
+    return dotNotationToObject(structuredClone(server?.config?.get?.('quic') || {}), structuredClone(DEFAULT_QUIC_CONFIG));
 }
 
 async function loadNativeQuic() {
@@ -45,10 +78,33 @@ function formatAddress(address, port) {
     return `${host.includes(':') ? `[${host}]` : host}:${port}`;
 }
 
+export async function* resolveProxyDestinations(server, proxy) {
+    for (const query of proxy) {
+        const response = await server.db.execute(query);
+        if (response?.success === false || response?.error?.length) throw new Error('QUIC routing query failed.');
+        yield* response.object || [];
+    }
+}
+
+async function relay(readable, writable, ondrain) {
+    const writer = writable.writer;
+    for await (const batch of readable) {
+        for (const chunk of batch) {
+            while (!writer.writeSync(chunk)) {
+                const drain = ondrain(writer);
+                if (drain === null) throw new Error('QUIC stream closed before drain.');
+                await drain;
+            }
+        }
+    }
+    await writer.end();
+}
+
 class QuicListener extends EventEmitter {
-    constructor(nativeQuic, server, port, options = {}) {
+    constructor(nativeQuic, server, port, options = {}, config = DEFAULT_QUIC_CONFIG) {
         super();
         this.nativeQuic = nativeQuic;
+        this.config = config;
         this.server = server;
         this.requestedPort = port;
         this.options = { ...options };
@@ -283,7 +339,81 @@ class QuicListener extends EventEmitter {
         this.emit('connection', session);
     }
 
-    dispatchStream(stream, headers) {
+    async dispatchStream(stream, headers) {
+        try {
+            if (this.cordoned) throw new Error('QUIC listener is cordoned.');
+            const server = this.server;
+            const authority = String(headers?.[':authority'] || '');
+            const host = authority.startsWith('[') ? authority.slice(1, authority.indexOf(']'))
+                : authority.replace(/:\d+$/, '');
+            let payload = {};
+            if (host) {
+                const organization = await server.db.getOrganization({ host });
+                payload = { host, organizationId: organization.uuid };
+            }
+            let config = dotNotationToObject(await server.config.query('quic') || {}, structuredClone(this.config));
+            config = await server.evaluate({ executeAST: config, payload });
+            for await (const destination of resolveProxyDestinations(server, config.proxy)) {
+                if (this.cordoned) break;
+                const serverId = destination.serverId ?? destination.uuid;
+                if (!serverId) continue;
+                const workerId = destination.workerId;
+                const sameServer = serverId === server.id;
+                if (sameServer && server.state?.isProxy) continue;
+                if (sameServer && (workerId == null || workerId === server.workerId)) {
+                    return this.dispatchLocal(stream, headers);
+                }
+                const port = workerId == null ? this.port : Number(destination.workerQuicPort);
+                if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+                if (!sameServer && !destination.host) continue;
+                const hostname = sameServer ? '127.0.0.1' : `${serverId}.${destination.host}`;
+                let upstream;
+                try {
+                    const { address } = await lookup(hostname);
+                    upstream = await this.nativeQuic.connect(formatAddress(address, port), {
+                        alpn: 'h3',
+                        servername: host || hostname,
+                        enableEarlyData: false
+                    });
+                    upstream.onerror = error => this.reportError(error);
+                    Promise.resolve(upstream.closed).catch(error => this.reportError(error));
+                    const opened = await upstream.opened;
+                    if (opened.validationErrorCode) throw new Error(opened.validationErrorReason || 'QUIC peer certificate validation failed.');
+                } catch (error) {
+                    this.reportError(error);
+                    if (upstream) void Promise.resolve(upstream.close()).catch(error => this.reportError(error));
+                    continue;
+                }
+                let outgoing;
+                try {
+                    if (this.cordoned) throw new Error('QUIC listener is cordoned.');
+                    const { ondrain } = await import(/* webpackIgnore: true */ 'node:stream/iter');
+                    outgoing = await upstream.createBidirectionalStream({
+                        onheaders: response => stream.sendHeaders(response),
+                        oninfo: response => stream.sendInformationalHeaders(response),
+                        ontrailers: trailers => { stream.pendingTrailers = trailers; }
+                    });
+                    outgoing.onerror = error => this.reportError(error);
+                    stream.ontrailers = trailers => { outgoing.pendingTrailers = trailers; };
+                    if (!outgoing.sendHeaders(headers)) throw new Error('QUIC request headers were not sent.');
+                    await Promise.all([relay(stream, outgoing, ondrain), relay(outgoing, stream, ondrain)]);
+                } catch (error) {
+                    outgoing?.destroy(error);
+                    throw error;
+                } finally {
+                    // Avoid forced session destruction while a writer is flow-controlled.
+                    void Promise.resolve(upstream.close()).catch(error => this.reportError(error));
+                }
+                return;
+            }
+            throw new Error('No QUIC routing destination available.');
+        } catch (error) {
+            this.reportError(error);
+            stream.destroy?.(error);
+        }
+    }
+
+    dispatchLocal(stream, headers) {
         this.emit('stream', stream, headers);
         const handler = this.handlers.onheaders || this.handlers.stream;
         if (typeof handler !== 'function') return;
@@ -374,7 +504,7 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
         const key = Number(port);
         if (!Number.isInteger(key) || key < 0 || key > 65535) throw new RangeError(`Invalid QUIC port: ${port}`);
         if (api[key]) return api[key];
-        const listener = new QuicListener(nativeQuic, server, key, options);
+        const listener = new QuicListener(nativeQuic, server, key, options, config);
         listener.cordoned = cordoned;
         instances.add(listener);
         Object.defineProperty(api, key, { value: listener, enumerable: true, configurable: true });
