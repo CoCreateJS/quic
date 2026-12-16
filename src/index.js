@@ -3,34 +3,7 @@ import { lookup } from 'node:dns/promises';
 import { dotNotationToObject } from '@cocreate/utils';
 
 const DEFAULT_QUIC_CONFIG = {
-    enabled: true,
-    proxy: [
-        {
-            execute: 'db.object.read',
-            array: 'servers',
-            filter: {
-                query: {
-                    uuid: '$server.id',
-                    'state.isProxy': false,
-                    'primary.status': 'running'
-                },
-                limit: 1
-            }
-        },
-        {
-            execute: 'db.object.read',
-            array: 'servers',
-            filter: {
-                query: {
-                    'state.isProxy': false,
-                    'state.isDNS': false,
-                    'primary.status': 'running'
-                },
-                sort: [{ key: 'uuid', direction: 'asc' }],
-                limit: 0
-            }
-        }
-    ]
+    enabled: true
 };
 
 async function within(operation, milliseconds, message) {
@@ -80,6 +53,7 @@ function formatAddress(address, port) {
 }
 
 export async function* resolveProxyDestinations(server, proxy) {
+    if (!Array.isArray(proxy)) return;
     for (const query of proxy) {
         const response = await server.db.execute(query);
         if (response?.success === false || response?.error?.length) throw new Error('QUIC routing query failed.');
@@ -361,6 +335,10 @@ class QuicListener extends EventEmitter {
             let config = dotNotationToObject(await server.config.query('quic') || {}, structuredClone(this.config));
             config = await server.evaluate({ executeAST: config, payload });
             if (config.enabled === false) return this.dispatchLocal(stream, localHeaders);
+            if (!Array.isArray(config.proxy) || config.proxy.length === 0) {
+                if (!server.state?.isProxy) return this.dispatchLocal(stream, localHeaders);
+                throw new Error('No QUIC routing destination available.');
+            }
             for await (const destination of resolveProxyDestinations(server, config.proxy)) {
                 if (this.cordoned) break;
                 const destinationId = destination.serverId ?? destination.uuid;
