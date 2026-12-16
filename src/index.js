@@ -57,6 +57,7 @@ const EXPECTED_UNAVAILABLE_CODES = new Set([
     'ERR_QUIC_NOT_AVAILABLE',
     'ERR_QUIC_DISABLED'
 ]);
+const ROUTE_HEADER = 'x-cocreate-quic-route';
 
 function quicConfig(server) {
     return dotNotationToObject(structuredClone(server?.config?.get?.('quic') || {}), structuredClone(DEFAULT_QUIC_CONFIG));
@@ -119,7 +120,7 @@ class QuicListener extends EventEmitter {
         this.lastStart = {};
         this.renewals = Promise.resolve();
         this.stopVersion = 0;
-        this.cordoned = false;
+        this.cordoned = Boolean(server.state?.isCordon || server.state?.isCordoned);
     }
 
     get listening() {
@@ -346,27 +347,34 @@ class QuicListener extends EventEmitter {
             const authority = String(headers?.[':authority'] || '');
             const host = authority.startsWith('[') ? authority.slice(1, authority.indexOf(']'))
                 : authority.replace(/:\d+$/, '');
+            const visited = String(headers?.[ROUTE_HEADER] || '').split(',').map(value => value.trim()).filter(Boolean);
+            const serverId = String(server.id || '');
+            if (serverId && visited.includes(serverId)) throw new Error('QUIC routing loop detected.');
+            if (visited.length >= 8) throw new Error('QUIC routing hop limit exceeded.');
+            const localHeaders = { ...headers };
+            delete localHeaders[ROUTE_HEADER];
             let payload = {};
             if (host) {
-                const organization = await server.db.getOrganization({ host });
-                payload = { host, organizationId: organization.uuid };
+                const organizationId = await server.db.getOrganizationId({ host });
+                payload = { host, ...(organizationId ? { organizationId } : {}) };
             }
             let config = dotNotationToObject(await server.config.query('quic') || {}, structuredClone(this.config));
             config = await server.evaluate({ executeAST: config, payload });
+            if (config.enabled === false) return this.dispatchLocal(stream, localHeaders);
             for await (const destination of resolveProxyDestinations(server, config.proxy)) {
                 if (this.cordoned) break;
-                const serverId = destination.serverId ?? destination.uuid;
-                if (!serverId) continue;
+                const destinationId = destination.serverId ?? destination.uuid;
+                if (!destinationId) continue;
                 const workerId = destination.workerId;
-                const sameServer = serverId === server.id;
+                const sameServer = destinationId === server.id;
                 if (sameServer && server.state?.isProxy) continue;
                 if (sameServer && (workerId == null || workerId === server.workerId)) {
-                    return this.dispatchLocal(stream, headers);
+                    return this.dispatchLocal(stream, localHeaders);
                 }
                 const port = workerId == null ? this.port : Number(destination.workerQuicPort);
                 if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
                 if (!sameServer && !destination.host) continue;
-                const hostname = sameServer ? '127.0.0.1' : `${serverId}.${destination.host}`;
+                const hostname = sameServer ? '127.0.0.1' : `${destinationId}.${destination.host}`;
                 let upstream;
                 try {
                     const { address } = await lookup(hostname);
@@ -395,14 +403,31 @@ class QuicListener extends EventEmitter {
                     });
                     outgoing.onerror = error => this.reportError(error);
                     stream.ontrailers = trailers => { outgoing.pendingTrailers = trailers; };
-                    if (!outgoing.sendHeaders(headers)) throw new Error('QUIC request headers were not sent.');
-                    await Promise.all([relay(stream, outgoing, ondrain), relay(outgoing, stream, ondrain)]);
+                    const forwardedHeaders = { ...headers };
+                    forwardedHeaders[ROUTE_HEADER] = [...visited, ...(serverId ? [serverId] : [])].join(',');
+                    if (!outgoing.sendHeaders(forwardedHeaders, { terminal: false })) throw new Error('QUIC request headers were not sent.');
+                    const relays = [relay(stream, outgoing, ondrain), relay(outgoing, stream, ondrain)];
+                    try {
+                        await Promise.all(relays);
+                    } catch (error) {
+                        outgoing.destroy(error);
+                        stream.destroy?.(error);
+                        await within(Promise.allSettled(relays), 1000, 'QUIC stream relay shutdown timed out.')
+                            .catch(() => upstream.destroy?.(error));
+                        throw error;
+                    }
                 } catch (error) {
                     outgoing?.destroy(error);
                     throw error;
                 } finally {
-                    // Avoid forced session destruction while a writer is flow-controlled.
-                    void Promise.resolve(upstream.close()).catch(error => this.reportError(error));
+                    try {
+                        await within(Promise.resolve().then(() => upstream.close()), 1000,
+                            'QUIC upstream session shutdown timed out.');
+                    } catch (error) {
+                        this.reportError(error);
+                        upstream.destroy?.(error);
+                        await Promise.resolve(upstream.closed).catch(() => {});
+                    }
                 }
                 return;
             }
@@ -475,7 +500,7 @@ export async function init(server, { loadNative = loadNativeQuic } = {}) {
 
     const api = { config, enabled: true, available: true, reason: null, createServer };
     const instances = new Set();
-    let cordoned = false;
+    let cordoned = Boolean(server.state?.isCordon || server.state?.isCordoned);
     let ready = false;
     let pending = Promise.resolve();
     const serialize = action => {

@@ -12,10 +12,23 @@ const hasOpenSSL = spawnSync('openssl', ['version'], { stdio: 'ignore' }).status
 
 function makeServer(enabled = true) {
     const shutdownHandlers = new Set();
-    const http3 = { enabled };
+    const quic = { enabled };
     return {
+        id: 'test-server',
+        isWorker: true,
+        state: { isProxy: false },
         shutdownHandlers,
-        config: { get: key => key === 'http3' ? http3 : key === 'http3.enabled' ? enabled : undefined }
+        db: {
+            async getOrganizationId() { return null; },
+            async execute() { return { object: [{ serverId: 'test-server' }] }; }
+        },
+        evaluate: async ({ executeAST }) => executeAST,
+        on() {},
+        off() {},
+        config: {
+            get: key => key === 'quic' ? quic : undefined,
+            query: async () => ({})
+        }
     };
 }
 
@@ -176,6 +189,14 @@ test('native Node HTTP/3 serves requests when QUIC is compiled and activated', {
         for await (const batch of stream) for (const chunk of batch) chunks.push(Buffer.from(chunk));
         assert.equal(responseHeaders[':status'], 200);
         assert.equal(Buffer.concat(chunks).toString(), 'served /health');
+
+        const loop = await session.createBidirectionalStream();
+        loop.onerror = () => {};
+        loop.sendHeaders({ ':method': 'GET', ':path': '/loop', ':scheme': 'https',
+            ':authority': `localhost:${port}`, 'x-cocreate-quic-route': 'test-server' }, { terminal: true });
+        await assert.rejects(async () => {
+            for await (const _batch of loop) { /* routing loop is rejected before dispatch */ }
+        });
         await session.close();
         await listener.stop();
     } finally {
